@@ -1,8 +1,20 @@
 from _pydrofoilcapi_cffi import ffi
 import _pydrofoil
+from time import perf_counter
 
+import os
 import sys
 sys.modules['__main__'] = type(sys)('__main__')
+
+# PYDROFOIL_JIT=<opts>: the equivalent of the standalone's --jit flag
+_jitopts = os.environ.get('PYDROFOIL_JIT')
+if _jitopts:
+    try:
+        import pypyjit
+        pypyjit.set_param(_jitopts)
+        print("JIT: set_param(%r)" % (_jitopts,))
+    except Exception as _e:
+        print("JIT: set_param(%r) failed: %s" % (_jitopts, _e))
 
 all_cpu_handles = []
 
@@ -11,14 +23,19 @@ class C:
         self.rv64 = rv64
         self.arg = n
         self.callbacks = None
-        self.dma_regions = []  # list of (base_address, size, memory_buffer)
         self.breakpoints = []  # list of breakpoints
         self.verbosity = True
+        self.htif_tohost = None
+        self.ext_clint = None
+        self.irq_lines_ptr = None
+        self.insns_per_tick = None
+        self.hartid = None
         self.reset()
 
-    def _set_callbacks(self, read, write, payload):
+    def _set_callbacks(self, read, write, cas, payload):
         self.read = read
         self.write = write
+        self.cas = cas
         self.mem = ffi.new('uint64_t[1]')
         
         WIDTH_MAP = {
@@ -33,23 +50,10 @@ class C:
                 return WIDTH_MAP[width]
             except KeyError:
                 raise ValueError(f"Unsupported width: {width}")
-            
-        
-        def dma_lookup(addr, ptr_type):
-            for base, size, memory in self.dma_regions:
-                if base <= addr < base + size:
-                    offset = addr - base
-                    return ffi.cast(ptr_type, memory + offset)
-            return None
 
         def pyread(addr, width):
             addr = int(addr)
             ptr_type, bitv_size = resolve_width(width)
-
-            # Check DMA regions first
-            ptr = dma_lookup(addr, ptr_type)
-            if ptr is not None:
-                return _pydrofoil.bitvector(bitv_size, ptr[0])
 
             # Fall back to callback
             res = self.read(self._handle, addr, width, ffi.cast(ptr_type, self.mem), payload)
@@ -61,16 +65,19 @@ class C:
             value = int(value)
             ptr_type, bitv_size = resolve_width(width)
 
-            # Check DMA regions first
-            ptr = dma_lookup(addr, ptr_type)
-            if ptr is not None: # How useful can it be if we're not using ptr afterwards?
-                ptr[0] = value
-                return
-
-            # Fall back to callback
             res = self.write(self._handle, addr, width, value, payload)
             assert res == 0
-        self.callbacks = _pydrofoil.Callbacks(mem_read_intercept=pyread, mem_write_intercept=pywrite)
+
+        def pycas(addr, width, expected, value):
+            addr = int(addr)
+            value = int(value)
+            expected = int(expected)
+
+            ptr_type, bitv_size = resolve_width(width)
+
+            res = self.cas(self._handle, addr, width, value, expected, payload)
+            return res == 0
+        self.callbacks = _pydrofoil.Callbacks(mem_read_intercept=pyread, mem_write_intercept=pywrite, cas_intercept=pycas)
 
     def set_verbosity(self, verbosity):
         self.verbosity = verbosity
@@ -91,10 +98,37 @@ class C:
             self.cpu = cls(self.arg)
         self.steps = 0
         self.cpu._set_sail_memory_bounds(0x00000000, 0x4000000000)
+        if self.htif_tohost is not None:
+            self.cpu._set_htif_tohost(self.htif_tohost)
+        if self.ext_clint is not None:
+            self.cpu._set_ext_clint(self.ext_clint)
+        if self.insns_per_tick is not None:
+            self.cpu._set_instructions_per_tick(self.insns_per_tick)
+        if self.irq_lines_ptr is not None:
+            self.cpu._set_irq_lines_ptr(self.irq_lines_ptr)
+        if self.hartid is not None:
+            self.cpu.write_register('mhartid', self.hartid)
         self.set_verbosity(self.verbosity)
+
+def _apply_jit_params():
+    """PYDROFOIL_JIT=<pypyjit set_param string>, e.g. "off" or
+    "threshold=100000".
+    """
+    import os
+    params = os.environ.get("PYDROFOIL_JIT")
+    if not params:
+        return
+    try:
+        import pypyjit
+        pypyjit.set_param(params)
+        print("JIT: set_param(%r)" % params)
+    except Exception as e:
+        print("JIT: set_param(%r) failed: %s" % (params, e))
+
 
 @ffi.def_extern()
 def pydrofoil_allocate_cpu(spec, fn):
+    _apply_jit_params()
     if spec:
         rv64 = "64" in ffi.string(spec).decode('utf-8')
     else:
@@ -153,26 +187,57 @@ def pydrofoil_cpu_remove_breakpoint(i, addr):
 
 
 @ffi.def_extern()
-def pydrofoil_cpu_set_ram_read_write_callback(i, read_cb, write_cb, payload):
+def pydrofoil_cpu_set_ram_read_write_callback(i, read_cb, write_cb, cas_cb, payload):
     cpu = ffi.from_handle(i)
-    cpu._set_callbacks(read_cb, write_cb, payload)
+    cpu._set_callbacks(read_cb, write_cb, cas_cb, payload)
     cpu.reset()
     return 0
+
+# This function was very useful to track and debug interrupt storms!
+def _irq_dump(cpu, tag):
+    if not os.environ.get('PYD_DUMP') or not cpu.irq_lines_ptr:
+        return
+    r = cpu.cpu.read_register
+    vp = ffi.cast('uint64_t *', cpu.irq_lines_ptr)[0]
+    mip, mie = int(r('mip')), int(r('mie'))
+    key = (mip & 0x88, vp, mie & 0x88)
+    if key == getattr(cpu, '_last_key', None):
+        return
+    cpu._last_key = key
+    try:
+        internal = " int_mtimecmp=%#x int_mtime=%#x" % (int(r('mtimecmp')), int(r('mtime')))
+    except Exception:
+        internal = ""
+    print("[py] %-5s hart %s pc=%#x mip=%#x mie=%#x vp=%#x%s"
+          % (tag, cpu.hartid, int(r('pc')), mip, mie, vp, internal), flush=True)
+
 
 @ffi.def_extern()
 def pydrofoil_cpu_simulate(i, steps):
     cpu = ffi.from_handle(i)
     cpu.steps = 0
 
+    #start = perf_counter()
+
+    if not cpu.breakpoints:
+        _irq_dump(cpu, "START")
+        n = cpu.cpu.run(steps)
+        _irq_dump(cpu, "END")
+        return n
+
+    # end = perf_counter()
+    # elapsed = end-start
+    # print("Steps: " + str(steps) + " Time needed: " + str(elapsed))     
+
     for _ in range(steps):
+        
+        pc_val = cpu.cpu.read_register('pc')
 
-        if cpu.breakpoints: # Only if the breakpoint list is not empty, read the pc
-            pc_val = cpu.cpu.read_register('pc')
-
-            if pc_val in cpu.breakpoints: # Check if the pc is in the list
-                return cpu.steps # return if it is
+        if pc_val in cpu.breakpoints: # Check if the pc is in the list
+            return cpu.steps # return if it is
 
         cpu.step()
+
     return cpu.steps
 
 @ffi.def_extern()
@@ -191,20 +256,42 @@ def pydrofoil_cpu_read_reg(i, name):
         return 1
 
 @ffi.def_extern()
-def pydrofoil_set_interrupt_pending(i, value):
+def pydrofoil_cpu_set_htif_tohost(i, tohost):
     cpu = ffi.from_handle(i)
+    cpu.htif_tohost = int(tohost)
+    cpu.cpu._set_htif_tohost(cpu.htif_tohost)
+    return 0
 
-    bit_size = 64 if cpu.rv64 else 32
+@ffi.def_extern()
+def pydrofoil_cpu_set_external_clint(i, enable):
+    cpu = ffi.from_handle(i)
+    cpu.ext_clint = int(enable)
+    cpu.cpu._set_ext_clint(cpu.ext_clint)
+    return 0
 
-    if value > 0:
-        cpu.cpu.write_register('mip', _pydrofoil.bitvector(bit_size, 1) << value)
-    else:
-        cpu.cpu.write_register('mip', _pydrofoil.bitvector(bit_size, 0))
+@ffi.def_extern()
+def pydrofoil_set_interrupt_lines(i, lines_ptr):
+    cpu = ffi.from_handle(i)
+    cpu.irq_lines_ptr = int(ffi.cast("uintptr_t", lines_ptr))
+    cpu.cpu._set_irq_lines_ptr(cpu.irq_lines_ptr)
+    return 0
 
-    mstatus = cpu.cpu.lowlevel.read_CSR(0x300)
-    mie = cpu.cpu.lowlevel.read_CSR(0x304)
-    mip = cpu.cpu.lowlevel.read_CSR(0x344)
-    print("value, mstatus, mie, mip:", value, hex(mstatus), hex(mie), hex(mip))
+@ffi.def_extern()
+def pydrofoil_set_instructions_per_tick(i, insns_per_tick):
+    cpu = ffi.from_handle(i)
+    cpu.insns_per_tick = int(insns_per_tick)
+    cpu.cpu._set_instructions_per_tick(cpu.insns_per_tick)
+    return 0
+
+@ffi.def_extern()
+def pydrofoil_cpu_set_hartid(i, hartid):
+    cpu = ffi.from_handle(i)
+    cpu.hartid = int(hartid)
+    try:
+        cpu.cpu.write_register('mhartid', cpu.hartid)
+    except Exception as e:
+        print("Setting mhartid failed:", e)
+        return 1
     return 0
 
 @ffi.def_extern()
@@ -235,8 +322,15 @@ def pydrofoil_cpu_set_dma_region(i, base_address, size, memory):
     cpu = ffi.from_handle(i)
     if cpu.callbacks is None:
         return -1  # RAM callbacks must be set first
-    cpu.dma_regions.append((base_address, size, memory))
+    
+    ptr_val = int(ffi.cast("uintptr_t", memory))
+    cpu.cpu.add_dmi_region(base_address, size, ptr_val)
     return 0
+
+@ffi.def_extern()
+def pydrofoil_get_htif_done(i):
+    cpu = ffi.from_handle(i)
+    return cpu.cpu.get_htif_done()
 
 sys.modules['__main__'].__dict__.update(globals())
 sys.argv = ['embedded-pypy']

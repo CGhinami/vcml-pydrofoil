@@ -18,22 +18,16 @@ int write_mem(void* cpu, uint64_t address, int size, uint64_t value, void* paylo
 {
     auto core = reinterpret_cast<core::PydrofoilCore*>(payload);
 
-    core::PydrofoilCore::MemAccess memtask;
+    core::MemAccess memtask;
 
-    memtask.type = core::PydrofoilCore::MemTask::Write;
+    memtask.type = core::MemTask::Write;
     memtask.addr = address;
     memtask.size = size;
     memtask.value = value;
 
-    std::future<bool> res = memtask.result.get_future();
+    core->memtask_mailbox.submit(memtask);
 
-    {
-        std::lock_guard lock(core->memtask_mutex);
-        core->memtask_queue.push(std::move(memtask));
-    }
-    core->memtask_cv.notify_one();
-
-    return res.get() ? 0 : 1;
+    return memtask.success ? 0 : 1;
 }
 
 // The debug leads to a debug transaction avoid timig annotation --> no wait --> we dont have to be in a sc_thread
@@ -41,20 +35,31 @@ int read_mem(void* cpu, uint64_t address, int size, void* destination, void* pay
 {
     auto core = reinterpret_cast<core::PydrofoilCore*>(payload);
 
-    core::PydrofoilCore::MemAccess memtask;
+    core::MemAccess memtask;
 
-    memtask.type = core::PydrofoilCore::MemTask::Read;
+    memtask.type = core::MemTask::Read;
     memtask.addr = address;
     memtask.size = size;
     memtask.dest = destination;
 
-    std::future<bool> res = memtask.result.get_future();
+    core->memtask_mailbox.submit(memtask);
 
-    {
-        std::lock_guard lock(core->memtask_mutex);
-        core->memtask_queue.push(std::move(memtask));
-    }
-    core->memtask_cv.notify_one();
+    return memtask.success ? 0 : 1;
+}
 
-    return res.get() ? 0 : 1;
+
+int compare_and_swap(void* cpu, uint64_t address, int size, uint64_t value, uint64_t expected, void* payload){
+    auto core = reinterpret_cast<core::PydrofoilCore*>(payload);
+
+    core::MemAccess memtask;
+
+    memtask.type = core::MemTask::Cas;
+    memtask.addr = address;
+    memtask.size = size;
+    memtask.value = value;
+    memtask.expected = expected;
+
+    core->memtask_mailbox.submit(memtask);
+
+    return memtask.success ? 0 : 1;
 }

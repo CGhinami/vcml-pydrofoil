@@ -31,6 +31,12 @@ add_executable(sysc_vp
     ${SRC}/python_tasks.cpp
     ${SRC}/memory_callbacks.cpp
     ${SRC}/uart_injector.cpp
+    ${SRC}/multicore_simdev.cpp
+    ${SRC}/pydrofoil_lib.cpp
+)
+
+target_compile_definitions(sysc_vp PRIVATE
+    DEFAULT_PYDROFOIL_LIB="${PYDROFOIL_LIB_DIR}/libpydrofoilcapi_cffi.so"
 )
 
 # in ${PYDROFOIL_LIB_DIR} we have pydrofoilcapi.h

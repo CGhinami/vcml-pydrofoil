@@ -13,34 +13,44 @@
 
 namespace core {
 
-PydrofoilCore::PydrofoilCore(const sc_core::sc_module_name& name):
+// There is the possibility of overwriting the 
+// default path with an environmental variable
+static std::string get_pylib_path()
+{
+    const char* lib = std::getenv("PYDROFOIL_LIB");
+    return lib && *lib ? lib : DEFAULT_PYDROFOIL_LIB;
+}
+
+PydrofoilCore::PydrofoilCore(const sc_core::sc_module_name& name, uint64_t hart_id):
     vcml::processor(name, "riscv"),
     elf("elf", ""),
     arch_name("arch_name", "rv64"),
     verbosity("verbose", false),
+    htif_tohost("htif_tohost", 0),
+    pylib_path("pydrofoil_lib", get_pylib_path()),
+    hart_id(hart_id),
     cpu(nullptr),
-    use_dmi(true),
     n_cycles(0),
+    use_dmi(true),
+    core_arch(arch_name.c_str(), arch_name == "rv64" ? 64 : 32, architecture::regdb_riscv, 33),
     step(true), // For the first execution we want just 1 instruction to run
-    stop_worker(false),
-    core_arch(arch_name.c_str(), arch_name == "rv64" ? 64 : 32, architecture::regdb_riscv, 33)
+    current_simtask(nullptr),
+    insns_per_tick(0),
+    stop_worker(false)
 {
     mwr::log_info("Running with arch: %d bit", 8 * core_arch.word_size());
     set_little_endian(); // Otherwise the gdbserver inverts the bytes it reads
+
+    // async is a property of the processor, if true we should run in parallel
+    std::string err = lib.load(pylib_path.get());
+    VCML_ERROR_ON(!err.empty(), "hart %lu: %s", (unsigned long)hart_id, err.c_str());
 
     python_worker_thread = std::thread(&PydrofoilCore::python_worker_loop, this);
 
     backend::PythonTask task;
     task.py_funct = backend::Funct::Init;
     task.arg = arch_name;
-    std::future<uint64_t> done = task.result.get_future();
-
-    {
-        std::lock_guard lock(task_mutex);
-        task_queue.push(std::move(task));
-    }
-    task_cv.notify_one(); // notify the waiting thread
-    done.get();           // Wait for the result
+    task_mailbox.submit(task); // blocks (spinning) until the worker thread has handled it
 
     set_verbosity(verbosity.get());
 
@@ -48,70 +58,38 @@ PydrofoilCore::PydrofoilCore(const sc_core::sc_module_name& name):
         define_cpureg_rw(i, core_arch.get_regs_ptr()[i].gdb_name, core_arch.word_size());
 }
 
-void PydrofoilCore::test_reg_access(size_t regno)
-{
-    size_t write_val = 0;
-    size_t read_old_val = 0;
-
-    // Read old reg value
-    read_reg_dbg(regno, &read_old_val, core_arch.word_size());
-    mwr::log_info("Value from register x%ld: 0x%lx", regno, read_old_val);
-    // Change reg value
-    write_val = 0x10;
-    write_reg_dbg(regno, (const void*) &write_val, core_arch.word_size());
-    // Check if we changed it
-    size_t read_new_val = 0;
-    read_reg_dbg(regno, &read_new_val, core_arch.word_size());
-    mwr::log_info("New value from register x%ld: 0x%lx", regno, read_new_val);
-    // Restore old value
-    write_reg_dbg(1, (const void*) &read_old_val, core_arch.word_size());
-}
 
 PydrofoilCore::~PydrofoilCore()
 {
     if(cpu) {
         backend::PythonTask task;
         task.py_funct = backend::Funct::FreeCpu;
-        std::future<uint64_t> done = task.result.get_future();
 
-        {
-            std::lock_guard lock(task_mutex);
-            task_queue.push(std::move(task));
-            stop_worker = true;
-        }
-        task_cv.notify_one();
-        done.get();
+        // stop_worker must be set before submitting so that
+        // the python worker first services the request and then exits
+        stop_worker = true;
+        task_mailbox.submit(task);
     }
 
     python_worker_thread.join();
 }
 
-void PydrofoilCore::notify_pending_irq(bool set)
-{
-    uint32_t mip_val;
-    if(irq_num == MEIP)
-        mip_val = set ? (MEIP_BIT) : 0;
-    else if(irq_num == SEIP)
-        mip_val = set ? (SEIP_BIT) : 0;
-
-    backend::PythonTask task;
-    task.py_funct = backend::Funct::SetMIP;
-    task.arg = mip_val;
-    std::future<uint64_t> done = task.result.get_future();
-
-    {
-        std::lock_guard lock(task_mutex);
-        task_queue.push(std::move(task));
-    }
-    task_cv.notify_one(); // notify the waiting thread
-    done.get();           // Wait for the result
-}
 
 void PydrofoilCore::interrupt(size_t irq, bool set)
 {
-    is_irq_pending = set;
-    irq_num = irq;
+    if(irq >= NIRQ_LINES)
+        return;
+
+    // Watch out, 1 by definition is a signed int
+    const uint64_t mask = uint64_t{1} << irq_to_mip_bit[irq];
+
+    // fetch or/and ensure atomic operations!
+    if(set)
+        irq_lines.fetch_or(mask, std::memory_order_release);
+    else
+        irq_lines.fetch_and(~mask, std::memory_order_release);
 }
+
 
 bool PydrofoilCore::write_reg_dbg(size_t regno, const void* buf, size_t len)
 {
@@ -129,16 +107,10 @@ bool PydrofoilCore::write_reg_dbg(size_t regno, const void* buf, size_t len)
     std::memcpy(&reg_val, buf, len);
     task.arg = backend::WriteRegArgs{reg_name.c_str(), reg_val};
 
-    std::future<uint64_t> done = task.result.get_future();
-
-    {
-        std::lock_guard lock(task_mutex);
-        task_queue.push(std::move(task));
-    }
-    task_cv.notify_one(); // notify the waiting thread
-
-    return done.get(); // Wait for the result
+    task_mailbox.submit(task);
+    return task.result;
 }
+
 
 bool PydrofoilCore::read_reg_dbg(size_t regno, void* buf, size_t len)
 {
@@ -155,19 +127,14 @@ bool PydrofoilCore::read_reg_dbg(size_t regno, void* buf, size_t len)
     backend::PythonTask task;
     task.py_funct = backend::Funct::ReadReg;
     task.arg = reg_name;
-    std::future<uint64_t> done = task.result.get_future();
+    task_mailbox.submit(task);
 
-    {
-        std::lock_guard lock(task_mutex);
-        task_queue.push(std::move(task));
-    }
-    task_cv.notify_one(); // notify the waiting thread
-
-    uint64_t reg_val = done.get();   // Wait for the result
+    uint64_t reg_val = task.result;
     std::memcpy(buf, &reg_val, len); // Truncates if sizeof reg_val > word_size (only works with little-endian!)
 
     return true;
 }
+
 
 void PydrofoilCore::check_for_dmi_regions()
 {
@@ -178,18 +145,13 @@ void PydrofoilCore::check_for_dmi_regions()
             auto size = e - s + 1; // +1 to include the last byte
 
             mem_regions.emplace(s, MemRegion{dmi.get_dmi_ptr(), s, size});
+            mwr::log_info("DMI start: %lx, DMI end: %lx", s, e);
 
             backend::PythonTask task;
             task.py_funct = backend::Funct::SetDMI;
             task.arg = s;
-            std::future<uint64_t> done = task.result.get_future();
-
-            {
-                std::lock_guard lock(task_mutex);
-                task_queue.push(std::move(task));
-            }
-            task_cv.notify_one(); // notify the waiting thread
-            if(done.get() != 0)
+            task_mailbox.submit(task);
+            if(task.result != 0)
                 mwr::log_info("Setting DMI pointer failed");
         }
     }
@@ -198,62 +160,100 @@ void PydrofoilCore::check_for_dmi_regions()
 // Called from a coroutine
 void PydrofoilCore::simulate(size_t cycles)
 {
-    if(is_irq_pending.has_value()) {
-        notify_pending_irq(is_irq_pending.value());
-        is_irq_pending.reset();
-    }
-
     backend::PythonTask task;
     task.py_funct = backend::Funct::Simulate;
     task.arg = step ? 1 : cycles;
-    std::future<uint64_t> done = task.result.get_future();
 
-    {
-        std::lock_guard lock(task_mutex);
-        task_queue.push(std::move(task));
-    }
+    // post(), not submit(): we can't just spin-wait for the response here,
+    // because while the worker thread is inside pydrofoil_cpu_simulate() we
+    // may need to service a non-DMI memory access
+    task_mailbox.post(task);
+    current_simtask = &task;
 
-    task_cv.notify_one(); // notify the waiting thread
-
-    while(done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-        MemAccess memtask;
-
-        {
-            std::unique_lock<std::mutex> lock(memtask_mutex);
-            memtask_cv.wait(lock, [&] {
-                return !memtask_queue.empty() || (done.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
-            });
-
-            if(memtask_queue.empty())
+    try {
+        int spins = 0;
+        while(!task_mailbox.is_done()) {
+            MemAccess* memtask = memtask_mailbox.try_take();
+            if(memtask == nullptr) {
+                backend::relax(spins);
                 continue;
+            }
+            spins = 0;
 
-            memtask = std::move(memtask_queue.front());
-            memtask_queue.pop();
+            bool success = service_memtask(*memtask);
+            if(!success)
+                mwr::log_info("Memory access failed with address: %lx", memtask->addr);
+
+            memtask->success = success;
+            memtask_mailbox.complete();
         }
-
-        bool success = false;
-        if(memtask.type == MemTask::Read) {
-            success = (data.read(memtask.addr, memtask.dest, memtask.size, vcml::SBI_NONE) == tlm::TLM_OK_RESPONSE);
-            // memset(memtask.dest,0x297,8); // To be removed once the 0x1000 initial accesses are fixed
-        } else
-            success = (data.write(memtask.addr, &memtask.value, memtask.size, vcml::SBI_NONE) == tlm::TLM_OK_RESPONSE);
-
-        if(!success)
-            mwr::log_info("Memory access failed with address: %lx", memtask.addr);
-
-        memtask.result.set_value(success);
+    } catch(...) {
+        // When the exception propagates C++ starts unwinding the stack.
+        // The issue is that python_worker_loop might still access the task (so the stack we are unwinding)!
+        // Solution: finish this simulate step before throwing the exception
+        stop_simtask();
+        throw;
     }
+    task_mailbox.wait_done(); // already done; this just resets the mailbox for the next call
+    current_simtask = nullptr;
 
-    size_t current_steps = done.get();
-    bool brkpt_hit = current_steps > 0 && current_steps < cycles;
+    size_t current_steps = task.result;
+    bool early_return = current_steps > 0 && current_steps < cycles;
 
-    if(!step && brkpt_hit)
+    // hcheck for early exits
+    if(!step && check_htif_done())
+        handle_guest_exit();
+    else if(!step && early_return)
         handle_breakpoint_hit();
 
     n_cycles += current_steps;
     check_for_dmi_regions();
     step = false;
 }
+
+// The calling thread keeps running until the next wait()
+// then end_of_simulation() is called for every module
+void PydrofoilCore::handle_guest_exit()
+{
+    mwr::log_info("Stop requested");
+    vcml::request_stop();
+}
+
+
+bool PydrofoilCore::service_memtask(MemAccess& memtask)
+{
+    bool success = false;
+    auto access = [&]() {
+        if(memtask.type == MemTask::Read)
+            success = data.read(memtask.addr, memtask.dest, memtask.size, vcml::SBI_NONE) == tlm::TLM_OK_RESPONSE;
+        else if(memtask.type == MemTask::Write)
+            success = (data.write(memtask.addr, &memtask.value, memtask.size, vcml::SBI_NONE) == tlm::TLM_OK_RESPONSE);
+        else{ // CAS
+            uint64_t prec_val = 0;
+            uint64_t mask = memtask.size == 8 ? ~0ull : (1ull << (8 * memtask.size)) - 1; // the mask is either 64 or 32 ones
+
+            success = data.read(memtask.addr, &prec_val, memtask.size, vcml::SBI_NONE) == tlm::TLM_OK_RESPONSE 
+                      && ((prec_val & mask) == (memtask.expected & mask))
+                      && data.write(memtask.addr, &memtask.value, memtask.size, vcml::SBI_NONE) == tlm::TLM_OK_RESPONSE;
+        }
+    };
+
+    if(vcml::sc_is_async())
+        vcml::sc_sync(access);
+    else
+        access();
+    return success;
+}
+
+
+bool PydrofoilCore::check_htif_done()
+{
+    backend::PythonTask task;
+    task.py_funct = backend::Funct::GetExit;
+    task_mailbox.submit(task);
+    return task.result != 0;
+}
+
 
 void PydrofoilCore::handle_breakpoint_hit()
 {
@@ -265,37 +265,26 @@ void PydrofoilCore::handle_breakpoint_hit()
     notify_breakpoint_hit(pc_val);
 }
 
+
 bool PydrofoilCore::insert_breakpoint(vcml::u64 addr)
 {
     backend::PythonTask task;
     task.py_funct = backend::Funct::SetBrkp;
     task.arg = addr;
-    std::future<uint64_t> done = task.result.get_future();
-
-    {
-        std::lock_guard lock(task_mutex);
-        task_queue.push(std::move(task));
-    }
-
-    task_cv.notify_one(); // notify the waiting thread
-    return done.get();
+    task_mailbox.submit(task);
+    return task.result;
 }
+
 
 bool PydrofoilCore::remove_breakpoint(vcml::u64 addr)
 {
     backend::PythonTask task;
     task.py_funct = backend::Funct::RemoveBrkp;
     task.arg = addr;
-    std::future<uint64_t> done = task.result.get_future();
-
-    {
-        std::lock_guard lock(task_mutex);
-        task_queue.push(std::move(task));
-    }
-
-    task_cv.notify_one(); // notify the waiting thread
-    return done.get();
+    task_mailbox.submit(task);
+    return task.result;
 }
+
 
 // Called from a coroutine
 vcml::u64 PydrofoilCore::cycle_count() const
@@ -308,45 +297,21 @@ void PydrofoilCore::reset()
     // pydrofoil_cpu_reset(cpu);
 }
 
-/* How it would look like without the std::future
-   Pros: faster (see profiling)
-   Cons: error prone
-   --> Unless in the profiling we see that it's the bottleneck we stick with it
-void PydrofoilCore::set_pc(vcml::u64 value)
+
+void PydrofoilCore::set_insns_tick(vcml::u64 val)
 {
-    auto task = std::make_shared<PythonTask>(); //both threads refer to the same object
-    task->py_funct = Funct::SetPc;
-    task->arg = value;
-
-    {
-        std::lock_guard lock(task_mutex);
-        task_queue.push(task);  // Now we're copying a pointer to the struct
-    }
-    task_cv.notify_one(); // notify the waiting thread
-
-    {
-        std::unique_lock lock(task->done_mutex);
-        task->done_cv.wait(lock, [&] { return task->done; });
-    }
-    return done.value;
+    insns_per_tick = val;
 }
-*/
+
 
 void PydrofoilCore::set_verbosity(bool value)
 {
     backend::PythonTask task;
     task.py_funct = backend::Funct::SetVerbosity;
     task.arg = (uint32_t) value;
-    std::future<uint64_t> done = task.result.get_future();
-
-    {
-        std::lock_guard lock(task_mutex);
-        task_queue.push(std::move(task));
-    }
-    task_cv.notify_one(); // notify the waiting thread
-
-    done.get(); // Wait for the result
+    task_mailbox.submit(task);
 }
+
 
 void PydrofoilCore::python_worker_loop()
 {
@@ -354,42 +319,84 @@ void PydrofoilCore::python_worker_loop()
         *this);
 
     while(true) {
-        backend::PythonTask task;
-
-        { // We need unique_lock because:
-            // 1. we need wait()
-            // 2. wait can temporarely release the lock and reacquire once notified
-            // Neither 1. nor 2. are supported by lock_guard
-            std::unique_lock<std::mutex> lock(task_mutex);
-            task_cv.wait(lock, [this] { return !task_queue.empty() || stop_worker; });
-
-            if(stop_worker && task_queue.empty())
-                break;
-
-            task = std::move(task_queue.front()); // PythonTask has std::promise, not copyable!
-            task_queue.pop();                     // pop: reason not to use eg vectors
-        } // --> lock released (out of scope)
+        backend::PythonTask& task = task_mailbox.take(); // spins until the caller side posts a request
 
         auto it = handlers.find(task.py_funct);
         if(it != handlers.end())
             it->second(task);
+
+        task_mailbox.complete(); // unblocks the caller's wait_done()/is_done()
+
+        if(stop_worker)
+            break;
     }
 }
 
-void PydrofoilCore::end_of_elaboration()
-{
-    processor::end_of_elaboration();
 
+void PydrofoilCore::stop_simtask()
+{
+    if(!current_simtask)
+        return;
+
+    while(!task_mailbox.is_done()) {
+        MemAccess* memtask = memtask_mailbox.try_take();
+        if(memtask == nullptr)
+            continue;
+        if(memtask->type == MemTask::Read)
+            std::memset(memtask->dest, 0, memtask->size);
+        memtask->success = true;
+        memtask_mailbox.complete();
+    }
+    task_mailbox.wait_done();
+
+    // simulate() never got to count this quantum
+    n_cycles += current_simtask->result;
+    current_simtask = nullptr;
+}
+
+
+void PydrofoilCore::end_of_simulation()
+{
+    // async=true: simulate() runs on vcml's async thread, join it before
+    // touching the mailboxes from here (it finishes or drains its own quantum) --> is it really so important?
+    stop_simtask();
+    processor::end_of_simulation();
+}
+
+
+void PydrofoilCore::before_end_of_elaboration()
+{
     backend::PythonTask task;
     task.py_funct = backend::Funct::SetCb;
-    std::future<uint64_t> done = task.result.get_future();
+    task_mailbox.submit(task);
 
-    {
-        std::lock_guard lock(task_mutex);
-        task_queue.push(std::move(task));
+    // The model consults tohost on every access, not just at startup.
+    if(htif_tohost.get() != 0) {
+        backend::PythonTask htif_task;
+        htif_task.py_funct = backend::Funct::SetHtifTohost;
+        htif_task.arg = (uint64_t)htif_tohost.get();
+        task_mailbox.submit(htif_task);
+        mwr::log_info("HTIF tohost placed at 0x%lx", (unsigned long)htif_tohost.get());
     }
-    task_cv.notify_one(); // notify the waiting thread
-    done.get();           // Wait for the result
+
+    task.py_funct = backend::Funct::SetExtClint;
+    task.arg = uint64_t{1};
+    task_mailbox.submit(task);
+
+    task.py_funct = backend::Funct::SetIrqLines;
+    task.arg = reinterpret_cast<uint64_t*>(&irq_lines);
+    task_mailbox.submit(task);
+
+    task.py_funct = backend::Funct::SetTickFreq;
+    task.arg = insns_per_tick;
+    task_mailbox.submit(task);
+
+    task.py_funct = backend::Funct::SetHartId;
+    task.arg = hart_id;
+    task_mailbox.submit(task);
+    VCML_ERROR_ON(task.result != 0, "hart %lu: setting mhartid failed", (unsigned long)hart_id);
+
+    processor::before_end_of_elaboration();
 }
 
 } // namespace core

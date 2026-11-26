@@ -21,6 +21,15 @@ typedef int (*pydrofoil_mem_write_cb)(
     void* payload
 );
 
+typedef int (*pydrofoil_cas_cb)(
+    void* cpu,
+    uint64_t address,
+    int size,
+    uint64_t value,
+    uint64_t expected,
+    void* payload
+);
+
 
 // functions that come from rpython go here
 CFFI_DLLEXPORT void* pydrofoil_allocate_cpu(char*, const char*);
@@ -37,14 +46,24 @@ CFFI_DLLEXPORT int pydrofoil_cpu_remove_breakpoint(void* cpu, uint64_t addr);
 
 CFFI_DLLEXPORT int pydrofoil_cpu_set_pc(void* cpu, uint64_t value);
 CFFI_DLLEXPORT size_t pydrofoil_cpu_pc(void* cpu);
-CFFI_DLLEXPORT int pydrofoil_set_interrupt_pending(void* cpu, uint32_t value);
+CFFI_DLLEXPORT int pydrofoil_get_htif_done(void* cpu);
 
-//
+// Relocate the HTIF tohost/fromhost window. The model intercepts exactly
+// tohost and tohost+4 *before* the memory callbacks, so the default
+// (0x80001000) silently swallows guest accesses to that address. 
+CFFI_DLLEXPORT int pydrofoil_cpu_set_htif_tohost(void* cpu, uint64_t tohost);
+CFFI_DLLEXPORT int pydrofoil_cpu_set_external_clint(void* cpu, int enable);
+
+CFFI_DLLEXPORT int pydrofoil_set_interrupt_lines(void* cpu, uint64_t* lines_ptr);
+CFFI_DLLEXPORT int pydrofoil_set_instructions_per_tick(void* cpu, uint64_t insns_per_tick);
+
+CFFI_DLLEXPORT int pydrofoil_cpu_set_hartid(void* cpu, uint64_t hartid);
 
 CFFI_DLLEXPORT int pydrofoil_cpu_set_ram_read_write_callback(
         void* cpu,
         pydrofoil_mem_read_cb,
         pydrofoil_mem_write_cb,
+        pydrofoil_cas_cb,
         void* payload);
 
 // Set a DMA region for direct memory access
@@ -133,4 +152,3 @@ CFFI_DLLEXPORT int pydrofoil_cpu_set_dma_region(
 //    virtual bool start_basic_block_trace() override;
 //    virtual bool stop_basic_block_trace() override;
 //
-

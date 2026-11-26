@@ -12,8 +12,15 @@
 
 #include <vcml.h>
 #include "core.h"
-#include "vcml/models/riscv/plic.h"
+// #include "vcml/models/riscv/plic.h"
+// #include "vcml/models/serial/uart.h"
+// #include "vcml/models/generic/hwrng.h"
+// #include "vcml/models/virtio/mmio.h"
+// #include "vcml/models/virtio/blk.h"
 #include "uart_injector.h"
+#include "multicore_simdev.h"
+#include <memory>
+#include <vector>
 
 namespace virtual_platform {
 
@@ -32,11 +39,27 @@ enum : mwr::u64 {
     PLIC_LO = 0x1000a000,
     PLIC_HI = PLIC_LO + 0x224FFF - 1,
 
+    CLINT_LO = 0x02000000,
+    CLINT_HI = CLINT_LO + 0xC000 - 1,
+
     SIMDEV_LO = 0x10008000,
-    SIMDEV_HI = SIMDEV_LO + 0x1000 - 1
+    SIMDEV_HI = SIMDEV_LO + 0x1000 - 1,
+
+    MULTICORE_SIMDEV_LO = 0x1C203000,
+    MULTICORE_SIMDEV_HI = MULTICORE_SIMDEV_LO + 0x1000 - 1,
+
+    // The peripherals below exist for OS drivers compatibility
+    UART8250_LO = 0x10000000,
+    UART8250_HI = UART8250_LO + 0x1000 - 1,
+
+    HWRNG_LO = 0x10001000,
+    HWRNG_HI = HWRNG_LO + 0x1000 - 1,
+
+    VIRTIO0_LO = 0x14000000,
+    VIRTIO0_HI = VIRTIO0_LO + 0x1000 - 1
 };
 
-enum : mwr::u64 { IRQ_UART0 = 5 };
+enum : mwr::u64 { IRQ_UART0 = 5, IRQ_UART8250 = 1, IRQ_VIRTIO0 = 12 };
 
 class system : public vcml::system {
     public:
@@ -45,12 +68,20 @@ class system : public vcml::system {
     using u64 = vcml::u64;
     using range = vcml::range;
 
+    vcml::property<size_t> ncores;
     vcml::property<range> ram;
     vcml::property<range> bram;
     vcml::property<range> addr_uart0;
     vcml::property<range> addr_plic;
+    vcml::property<range> addr_clint;
     vcml::property<vcml::range> addr_simdev;
+    vcml::property<range> addr_multicore_simdev;
+    vcml::property<range> addr_uart8250;
+    vcml::property<range> addr_hwrng;
+    vcml::property<range> addr_virtio0;
     vcml::property<int> irq_uart0;
+    vcml::property<int> irq_uart8250;
+    vcml::property<int> irq_virtio0;
 
     system(const sc_core::sc_module_name& nm);
     virtual ~system();
@@ -60,7 +91,7 @@ class system : public vcml::system {
     virtual int run() override;
 
     private:
-    core::PydrofoilCore m_core;
+    std::vector<std::unique_ptr<core::PydrofoilCore>> m_cores; // Are we sure we need unique_ptr here?
 
     vcml::generic::bus m_bus;
     vcml::generic::memory m_ram;
@@ -72,13 +103,24 @@ class system : public vcml::system {
     vcml::meta::loader m_loader;
 
     vcml::generic::clock m_clock_cpu;
+    vcml::generic::clock m_clock_rtc;
     vcml::generic::reset m_reset;
 
     vcml::serial::nrf51 m_uart0;
     vcml::riscv::plic m_plic;
+    vcml::riscv::clint m_clint;
 
     vcml::serial::terminal m_term;
     vcml::meta::simdev m_simdev;
+    vcml::meta::multicore_simdev m_multicore_simdev;
+
+    vcml::serial::uart8250 m_uart8250;
+    vcml::serial::terminal m_term8250;
+
+    vcml::generic::hwrng m_hwrng;
+
+    vcml::virtio::mmio m_virtio0;
+    vcml::virtio::blk m_virtio_blk;
 };
 
 } // namespace virtual_platform
