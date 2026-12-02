@@ -357,8 +357,13 @@ void PydrofoilCore::stop_simtask()
 
 void PydrofoilCore::end_of_simulation()
 {
-    // async=true: simulate() runs on vcml's async thread, join it before
-    // touching the mailboxes from here (it finishes or drains its own quantum) --> is it really so important?
+    // This is important so the the chain of events goes right:
+    // 1. sc_join_async() waits until async thread (simulate) has finished
+    // 2. the main SysC thread calls stop_simtask(), which then sees 
+    //    current_simtask == nullptr and returns immediately (as it is supposed to)
+    if(async)
+        vcml::sc_join_async();
+
     stop_simtask();
     processor::end_of_simulation();
 }

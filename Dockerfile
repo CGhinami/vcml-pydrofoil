@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y \
     pkg-config \
     libffi-dev \
     libgmp-dev \
+    time \
     zlib1g-dev
     
 # Copy everything to the working directory

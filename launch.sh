@@ -25,6 +25,9 @@ if [[ -z "$1" ]]; then
 fi
 
 VP_CFG=$1
+shift
+# Everything after the config file is passed to the VP, e.g. -c system.ncores=4
+VP_ARGS=("$@")
 
 if [[ -f "/configs/$VP_CFG" ]]; then
     VP_CFG="/configs/$VP_CFG"
@@ -44,12 +47,13 @@ export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:"$PYDROFOIL_BIN_DIR"
 if [[ "$DEBUG" == "1" ]]; then
     echo "Running in debug mode (gdb)…"
     if [[ ! -f "$VP_BENCHMARK"/gdb_vp_cmd.gdb ]]; then
-        gdb --args "$VP_BINARY" -f "$VP_CFG"
+        gdb --args "$VP_BINARY" -f "$VP_CFG" "${VP_ARGS[@]}"
     else
-        gdb -x "$VP_BENCHMARK"/gdb_vp_cmd.gdb --args "$VP_BINARY" -f "$VP_CFG"
+        gdb -x "$VP_BENCHMARK"/gdb_vp_cmd.gdb --args "$VP_BINARY" -f "$VP_CFG" "${VP_ARGS[@]}"
     fi
 else
     echo "Running normally…"
     #"$VP_BINARY" --trace-stdout -f "$VP_CFG"
-    "$VP_BINARY" -f "$VP_CFG"
+    # /usr/bin/time prints the peak memory (RSS) of the VP when it exits
+    /usr/bin/time -f "VP_PEAK_RSS_KB=%M" "$VP_BINARY" -f "$VP_CFG" "${VP_ARGS[@]}"
 fi

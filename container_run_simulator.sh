@@ -2,17 +2,22 @@
 set -e
 
 # Default container program
-CONTAINER_PROGRAM="docker"
+CONTAINER_PROGRAM="podman"
 CFG_FILE=""
+IMAGE_NAME="vcml-pydrofoil:latest"
 
 # Check if the first argument is explicitly 'docker' or 'podman'
 if [[ "$1" == "docker" || "$1" == "podman" ]]; then
     CONTAINER_PROGRAM="$1"
-    CFG_FILE="$2"
-else
-    # If it's not a container program, treat the first argument as the config file
-    CFG_FILE="$1"
+    shift
 fi
+
+CFG_FILE="$1"
+if [[ $# -gt 0 ]]; then
+    shift
+fi
+# Everything after the config file is passed unchanged to the VP
+VP_ARGS=("$@")
 
 if [[ "$CONTAINER_PROGRAM" == "docker" ]]; then
 
@@ -26,16 +31,22 @@ if [[ "$CONTAINER_PROGRAM" == "docker" ]]; then
 
 elif [[ "$CONTAINER_PROGRAM" == "podman" ]]; then
 
-	if command -v podman &> /dev/null; then
-		CONTAINER_PROGRAM_FLAGS="--userns keep-id"
-		echo "Using podman"
-	else
-		echo "Podman was selected but it is not installed. Exiting..."
-		exit 1
-	fi
+	# Check if root already sees the image
+    if [[ $EUID -eq 0 ]]; then
+        TARGET_USER="${SUDO_USER:-$USER}"
+
+        podman image exists "$IMAGE_NAME" || \
+            sudo -u "$TARGET_USER" XDG_RUNTIME_DIR=/run/user/$(id -u "$TARGET_USER") podman save "$IMAGE_NAME" | podman load
+
+        CONTAINER_PROGRAM_FLAGS="--security-opt label=disable"
+    else # Under SELinux we basically cant do anything, label=disable allows us basic operations on the mounted dirs (e.g., reading)
+        CONTAINER_PROGRAM_FLAGS="--userns keep-id --security-opt label=disable"
+    fi
 fi
 
-IMAGE_NAME="vcml-pydrofoil:latest"
+if [[ -n "$VP_HOST_CPUS" ]]; then
+    CONTAINER_PROGRAM_FLAGS="$CONTAINER_PROGRAM_FLAGS --cpuset-cpus $VP_HOST_CPUS"
+fi
 
 # Detects if the script is running in an interactive terminal (TTY)
 # If a TTY exists, use '-it'. If not (like in CI), only use '-i'
@@ -52,9 +63,9 @@ if [[ -n "$CFG_FILE" ]]; then
         $CONTAINER_PROGRAM_FLAGS \
         --rm \
         $INTERACTIVE_FLAGS \
-        -v "$(dirname "$(realpath "$CFG_FILE")"):/configs:ro" \
+        -v "$(dirname "$(realpath "$CFG_FILE")"):/configs" \
         "$IMAGE_NAME" \
-        "$CFG_BASENAME"
+        "$CFG_BASENAME" "${VP_ARGS[@]}"
 else
     $CONTAINER_PROGRAM run \
         $CONTAINER_PROGRAM_FLAGS \
