@@ -3,6 +3,7 @@ import _pydrofoil
 from time import perf_counter
 
 import os
+import gc
 import sys
 sys.modules['__main__'] = type(sys)('__main__')
 
@@ -144,12 +145,36 @@ def pydrofoil_allocate_cpu(spec, fn):
     cpu._handle = res
     return res
 
+def _dump_jit_stats():
+    # done for debugging purposes
+    path = os.environ.get("PYDROFOIL_JIT_STATS")
+    if not path:
+        return
+    try:
+        import pypyjit
+        st = pypyjit.get_stats_snapshot()   # segfaults if nothing was ever compiled
+        fmt = {'l': 'TargetToken(%d)', 'b': 'bridge %d', 'e': 'entry %d'}
+        with open(path, "w") as f:
+            f.write("{jit-summary\n")
+            for k, v in st.counter_times.items():
+                f.write("%s:\t%f\n" % (k, v))
+            for k, v in st.counters.items():
+                f.write("%s:\t%d\n" % (k, v))
+            f.write("jit-summary}\n{jit-backend-counts\n")
+            for (typ, num), count in st.loop_run_times.items():
+                f.write(fmt.get(typ, typ + " %d") % (num % 2**64) + ":%d\n" % count)
+            f.write("jit-backend-counts}\n")
+    except Exception as e:
+        print("JIT: stats dump failed: %s" % e)
+
 @ffi.def_extern()
 def pydrofoil_free_cpu(i):
     try:
         all_cpu_handles.remove(i)
     except Exception:
         return -1
+    if not all_cpu_handles:
+        _dump_jit_stats()
     return 0
 
 @ffi.def_extern()
@@ -191,6 +216,7 @@ def pydrofoil_cpu_set_ram_read_write_callback(i, read_cb, write_cb, cas_cb, payl
     cpu = ffi.from_handle(i)
     cpu._set_callbacks(read_cb, write_cb, cas_cb, payload)
     cpu.reset()
+    gc.collect()
     return 0
 
 # This function was very useful to track and debug interrupt storms!
@@ -217,28 +243,21 @@ def pydrofoil_cpu_simulate(i, steps):
     cpu = ffi.from_handle(i)
     cpu.steps = 0
 
-    #start = perf_counter()
+    # if not cpu.breakpoints:
+    n = cpu.cpu.run(steps)
+    return n  
 
-    if not cpu.breakpoints:
-        _irq_dump(cpu, "START")
-        n = cpu.cpu.run(steps)
-        _irq_dump(cpu, "END")
-        return n
-
-    # end = perf_counter()
-    # elapsed = end-start
-    # print("Steps: " + str(steps) + " Time needed: " + str(elapsed))     
-
-    for _ in range(steps):
+    # cpu.steps = 0
+    # for _ in range(steps):
         
-        pc_val = cpu.cpu.read_register('pc')
+    #     pc_val = cpu.cpu.read_register('pc')
 
-        if pc_val in cpu.breakpoints: # Check if the pc is in the list
-            return cpu.steps # return if it is
+    #     if pc_val in cpu.breakpoints: # Check if the pc is in the list
+    #         return cpu.steps # return if it is
 
-        cpu.step()
+    #     cpu.step()
 
-    return cpu.steps
+    # return cpu.steps
 
 @ffi.def_extern()
 def pydrofoil_cpu_cycles(i):
