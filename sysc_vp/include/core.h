@@ -57,6 +57,12 @@ struct MemAccess {
     bool success = false;  // written by the consumer (SystemC thread)
 };
 
+struct QuantumProfile {
+    using dur = std::chrono::steady_clock::duration;
+    uint64_t quanta = 0;
+    dur pydrofoil{}, other{}, systemc{};
+};
+
 // lookup array, constexpr is needed for internal linkage
 constexpr std::array<uint32_t, NIRQ_LINES> irq_to_mip_bit = {MEIP_BIT, SEIP_BIT, MTIP_BIT, MSIP_BIT};
 
@@ -69,6 +75,7 @@ class PydrofoilCore : public vcml::processor {
         vcml::property<vcml::u64> htif_tohost; // some apps rely on this to control the ISS, when left at
                                             // 0 it keeps the default value (0x80001000)
         vcml::property<std::string> pylib_path; // path to the pydrofoil .so library
+        vcml::property<bool> profile;                 // "profile", default false
 
         PydrofoilCore(const sc_core::sc_module_name& name, uint64_t hart_id);
         virtual ~PydrofoilCore();
@@ -83,12 +90,18 @@ class PydrofoilCore : public vcml::processor {
         bool use_dmi;
         tlm::tlm_dmi dmi_cache;
         std::unordered_map<uint64_t, MemRegion> mem_regions;
+        vcml::range dmi_preload;
+        bool has_dmi_preload;
+        void set_dmi_preload(const vcml::range& rg);
 
         // Memory access-related fields
         backend::Mailbox<MemAccess> memtask_mailbox;
 
         // Set pydrofoil timer frequency
         void set_insns_tick(vcml::u64 val);
+        // profiling
+        const QuantumProfile& get_profile() const { return m_prof; }
+        bool prof_on() const { return m_prof_on; }
 
         // SysC simulation methods
         virtual void simulate(size_t cycles) override;
@@ -101,11 +114,10 @@ class PydrofoilCore : public vcml::processor {
         virtual bool insert_breakpoint(vcml::u64 addr) override;
         virtual bool remove_breakpoint(vcml::u64 addr) override;
 
-    private:
+    private:        
         architecture::Model core_arch;
 
         // simulation fields
-        bool step;
         backend::PythonTask* current_simtask;
         uint64_t insns_per_tick;
 
@@ -118,6 +130,11 @@ class PydrofoilCore : public vcml::processor {
         std::thread python_worker_thread;
         mutable backend::Mailbox<backend::PythonTask> task_mailbox;; // mutable is needed to relax the const-correctness compiler checks
         bool stop_worker;
+
+        // profiling
+        bool m_prof_on = false;                       // copy of the property, set at elaboration
+        QuantumProfile m_prof;
+        std::chrono::steady_clock::time_point m_last_exit;
 
         // methods for guest-requested stops
         bool check_htif_done();
@@ -133,6 +150,7 @@ class PydrofoilCore : public vcml::processor {
 
     protected:
         virtual void before_end_of_elaboration() override;
+        virtual void end_of_elaboration() override;
         virtual void end_of_simulation() override;
 };
 

@@ -63,11 +63,12 @@ auto create_handlers(core::PydrofoilCore& pycore) -> std::unordered_map<Funct, s
                  Profiler t("Simulate");
 #endif
                  auto cycles = std::get<size_t>(task.arg);
+
+                 if(pycore.prof_on()) task.t_start = std::chrono::steady_clock::now();
                  auto n_steps = pycore.lib.pydrofoil_cpu_simulate(pycore.cpu, cycles);
-                 // pycore.n_cycles = pycore.lib.pydrofoil_cpu_cycles(pycore.cpu);
+                 if(pycore.prof_on()) task.t_end = std::chrono::steady_clock::now();
+                 
                  task.result = n_steps;
-                 // no notify needed any more: the SystemC thread is spinning on
-                 // task_mailbox.is_done() in simulate(), not blocked on a condition_variable
              }},
             {Funct::WriteReg,
              [&pycore](PythonTask& task) {

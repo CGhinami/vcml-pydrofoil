@@ -112,6 +112,8 @@ system::system(const sc_core::sc_module_name& nm):
 
         gpio_bind(m_clint, "irq_timer", i, c, "irq", core::MTIP);
         gpio_bind(m_clint, "irq_sw", i, c, "irq", core::MSIP);
+
+        c.set_dmi_preload(ram.get());
     }
 
     virtio_bind(m_virtio0, "virtio_out", m_virtio_blk, "virtio_in");
@@ -156,6 +158,22 @@ int system::run()
     vcml::log_info("  instructions   : %llu", ninsn);
     vcml::log_info("  sim speed      : %.1f MIPS", mips);
     vcml::log_info("  realtime ratio : %.2f / 1s", realtime == 0.0 ? 0.0 : realtime / duration);
+
+    for(auto& c : m_cores) {
+        if(!c->prof_on())
+            continue;
+
+        const auto& p = c->get_profile();
+        auto sec = [](auto d) { return std::chrono::duration<double>(d).count(); };
+        double pydro = sec(p.pydrofoil), other = sec(p.other), sysc = sec(p.systemc);
+
+        vcml::log_info("profile %s", c->name());
+        vcml::log_info("  quanta         : %llu", (unsigned long long)p.quanta);
+        vcml::log_info("  pydrofoil      : %.4fs", pydro);
+        vcml::log_info("  integration    : %.4fs", other);
+        vcml::log_info("  systemc        : %.4fs", sysc);
+        vcml::log_info("  startup/stop   : %.4fs", realtime - pydro - other - sysc);
+    }
 
     return result;
 }

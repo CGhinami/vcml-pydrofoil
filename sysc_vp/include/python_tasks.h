@@ -57,6 +57,7 @@ struct PythonTask {
     Funct py_funct;
     TaskArg arg;
     uint64_t result = 0; // written by the handler; valid once task_mailbox.submit() returns
+    std::chrono::steady_clock::time_point t_start, t_end;   // only set for Simulate when profiling
 };
 
 auto create_handlers(core::PydrofoilCore& pycore) -> std::unordered_map<Funct, std::function<void(PythonTask&)>>;

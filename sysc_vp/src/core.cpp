@@ -28,12 +28,14 @@ PydrofoilCore::PydrofoilCore(const sc_core::sc_module_name& name, uint64_t hart_
     verbosity("verbose", false),
     htif_tohost("htif_tohost", 0),
     pylib_path("pydrofoil_lib", get_pylib_path()),
+    profile("profile", false),
     hart_id(hart_id),
     cpu(nullptr),
     n_cycles(0),
     use_dmi(true),
+    dmi_preload({0,0}),
+    has_dmi_preload(false),
     core_arch(arch_name.c_str(), arch_name == "rv64" ? 64 : 32, architecture::regdb_riscv, 33),
-    step(true), // For the first execution we want just 1 instruction to run
     current_simtask(nullptr),
     insns_per_tick(0),
     stop_worker(false)
@@ -159,10 +161,18 @@ void PydrofoilCore::check_for_dmi_regions()
 
 // Called from a coroutine
 void PydrofoilCore::simulate(size_t cycles)
-{
+{        
+    using clk = std::chrono::steady_clock;
+    clk::time_point t0, t3;
+    if(m_prof_on) {
+        t0 = clk::now();
+        if(m_prof.quanta)                       // the first call has no "previous exit"
+            m_prof.systemc += t0 - m_last_exit;
+    }
+
     backend::PythonTask task;
     task.py_funct = backend::Funct::Simulate;
-    task.arg = step ? 1 : cycles;
+    task.arg = cycles;
 
     // post(), not submit(): we can't just spin-wait for the response here,
     // because while the worker thread is inside pydrofoil_cpu_simulate() we
@@ -200,15 +210,21 @@ void PydrofoilCore::simulate(size_t cycles)
     size_t current_steps = task.result;
     bool early_return = current_steps > 0 && current_steps < cycles;
 
+    n_cycles += current_steps;
+
     // hcheck for early exits
-    if(!step && check_htif_done())
+    if(check_htif_done())
         handle_guest_exit();
-    else if(!step && early_return)
+    else if(early_return)
         handle_breakpoint_hit();
 
-    n_cycles += current_steps;
-    check_for_dmi_regions();
-    step = false;
+    if(m_prof_on) {
+        m_prof.quanta++;
+        t3 = clk::now();
+        m_prof.pydrofoil += task.t_end - task.t_start;
+        m_prof.other   += (t3 - t0) - (task.t_end - task.t_start); // other = the whole simulate() - pydrofoil_sim
+        m_last_exit = t3;
+    }
 }
 
 // The calling thread keeps running until the next wait()
@@ -355,6 +371,12 @@ void PydrofoilCore::stop_simtask()
 }
 
 
+void PydrofoilCore::set_dmi_preload(const vcml::range& rg) { 
+    dmi_preload = rg; 
+    has_dmi_preload = true;
+}
+
+
 void PydrofoilCore::end_of_simulation()
 {
     // This is important so the the chain of events goes right:
@@ -369,8 +391,25 @@ void PydrofoilCore::end_of_simulation()
 }
 
 
+// At this point, the dmi cache should be empty, but lookup_dmi_ptr() grants us
+// access to the dmi region, gives us back the pointer and creates and fills the
+// dmi cache, so that check_for_dmi_regions() can give Pydrofoil the RAM ptr
+void PydrofoilCore::end_of_elaboration()
+{
+    processor::end_of_elaboration();
+
+    if(has_dmi_preload && use_dmi) {
+        if(!data.lookup_dmi_ptr(dmi_preload, vcml::VCML_ACCESS_READ_WRITE))
+            mwr::log_warn("no DMI for RAM at 0x%llx", (unsigned long long)dmi_preload.start);
+        check_for_dmi_regions();
+    }
+}
+
+
 void PydrofoilCore::before_end_of_elaboration()
 {
+    m_prof_on = profile;
+    
     backend::PythonTask task;
     task.py_funct = backend::Funct::SetCb;
     task_mailbox.submit(task);
