@@ -44,7 +44,7 @@ RUN ./build_sim.sh
 
 ENV LD_LIBRARY_PATH=/vcml-pydrofoil/pypy-pydrofoil-scripting-experimental/bin:/vcml-pydrofoil:/vcml-pydrofoil/build:/vcml-pydrofoil/sysc_vp:${LD_LIBRARY_PATH:-}
 
-RUN chmod +x launch.sh
+RUN chmod a+rx launch.sh
 
 # We're going to be using the absolute path, since the path starts with the "/"
 ENTRYPOINT ["/vcml-pydrofoil/launch.sh"]

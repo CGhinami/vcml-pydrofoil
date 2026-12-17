@@ -48,6 +48,10 @@ if [[ -n "$VP_HOST_CPUS" ]]; then
     CONTAINER_PROGRAM_FLAGS="$CONTAINER_PROGRAM_FLAGS --cpuset-cpus $VP_HOST_CPUS"
 fi
 
+if [[ -n "$VP_NO_NETWORK" ]]; then
+    CONTAINER_PROGRAM_FLAGS="$CONTAINER_PROGRAM_FLAGS --network none"
+fi
+
 # Detects if the script is running in an interactive terminal (TTY)
 # If a TTY exists, use '-it'. If not (like in CI), only use '-i'
 INTERACTIVE_FLAGS="-i"
